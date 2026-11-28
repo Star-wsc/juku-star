@@ -51,12 +51,20 @@ func (downloader *Downloader) hongguoDevice() (string, string, bool) {
 	return client.state.DeviceID, client.state.InstallID, client.state.Registered
 }
 
+// playbackDeviceIDs 播放取流的设备身份：优先设备池当前设备，未注册时回退官方设备号。
+func (downloader *Downloader) playbackDeviceIDs() (string, string) {
+	if deviceID, installID, ok := downloader.hongguoDevice(); ok {
+		return deviceID, installID
+	}
+	return hongguoPlaybackOfficialDeviceID, hongguoPlaybackOfficialInstallID
+}
+
 // ensureHongguoDevice 确保有一个可用的已注册设备。
 // rejected 是被上游判为无效的设备号：优先切换到设备池中的其它设备，池中没有时才注册新设备。
-func (downloader *Downloader) ensureHongguoDevice(ctx context.Context, rejected string) error {
+func (downloader *Downloader) ensureHongguoDevice(ctx context.Context, rejected map[string]bool) error {
 	client := downloader.hongguoClient()
 	client.mu.Lock()
-	if rejected == "" && client.state.Registered {
+	if len(rejected) == 0 && client.state.Registered {
 		client.mu.Unlock()
 		return nil
 	}
@@ -70,7 +78,7 @@ func (downloader *Downloader) ensureHongguoDevice(ctx context.Context, rejected 
 	defer client.deviceMu.Unlock()
 	// long: 并发请求可能已经注册好新设备，拿到锁后必须重新判断。
 	client.mu.Lock()
-	if rejected == "" && client.state.Registered {
+	if len(rejected) == 0 && client.state.Registered {
 		client.mu.Unlock()
 		return nil
 	}
@@ -290,10 +298,10 @@ func normalizeHongguoDevicesLocked(client *hongguoAppClient) {
 	client.state.Devices = devices
 }
 
-func useHongguoDeviceLocked(client *hongguoAppClient, rejected string) bool {
+func useHongguoDeviceLocked(client *hongguoAppClient, rejected map[string]bool) bool {
 	normalizeHongguoDevicesLocked(client)
 	for _, device := range client.state.Devices {
-		if rejected != "" && device.DeviceID == rejected {
+		if rejected[device.DeviceID] {
 			continue
 		}
 		client.state.DeviceID, client.state.InstallID, client.state.Registered = device.DeviceID, device.InstallID, true

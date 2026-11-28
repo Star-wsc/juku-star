@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"html"
 	"io"
 	"net/http"
@@ -133,7 +134,19 @@ func rankingTestDownloader(t *testing.T, transport rankingTransport) *Downloader
 	cfg := defaultConfig()
 	cfg.dataDir, cfg.OutputDir, cfg.ProxyURL, cfg.Retries = t.TempDir(), t.TempDir(), "direct", 1
 	d := NewDownloader(cfg)
-	d.client = &http.Client{Transport: transport}
+	// 设备注册是所有签名请求的前置，测试夹具统一自动应答；设备号递增以便断言轮换。
+	var registers atomic.Int32
+	d.client = &http.Client{Transport: rankingTransport(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path == "/service/2/device_register/" {
+			number := int(registers.Add(1))
+			body, _ := json.Marshal(map[string]any{
+				"device_id_str":  fmt.Sprintf("8000000000000000%02d", number),
+				"install_id_str": fmt.Sprintf("8000000000000001%02d", number),
+			})
+			return rankingHTTPResponse(request, http.StatusOK, string(body)), nil
+		}
+		return transport(request)
+	})}
 	d.limiter = newRequestLimiter(8, time.Nanosecond)
 	return d
 }

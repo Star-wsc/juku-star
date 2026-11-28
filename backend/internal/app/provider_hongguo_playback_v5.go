@@ -21,6 +21,10 @@ var hongguoV5HashTable = [64]uint32{0xebb64faf, 0x07aadcc2, 0xcf3187bf, 0xe01138
 
 const hongguoPlaybackBaseURL = "https://api5-normal-sinfonlinea.fqnovel.com"
 const hongguoPlaybackPath = "/novel/player/multi_video_model/player/v1/"
+// hongguoVideoTabPath 2026-11-24 上游口径：player 入口连续空正文后，取流首选迁移到 B 域 video_tab。
+const hongguoVideoTabPath = "/reading/bookapi/video_tab/multi_video_model/v1/"
+// hongguoPreloadPath 2026-11-23 起播放主链：preload/v1 + gzip 请求体 + dr_scene=preload。
+const hongguoPreloadPath = "/novel/player/multi_video_model/preload/v1"
 const hongguoPlaybackUserAgent = "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)"
 const hongguoV5License = "646637794"
 
@@ -32,13 +36,15 @@ func mustHexBytes(value string) []byte {
 	return raw
 }
 
-// hongguoPlaybackQuery 是 V5 播放链路的独立 query（版本 7.4.3.32）。
+// hongguoPlaybackQuery 是 V5 播放链路的 74532 精简 query（N3urda/hongguoTV 实测档位）。
 func hongguoPlaybackQuery(deviceID, installID string) url.Values {
 	return url.Values{
-		"aid": {"8662"}, "app_name": {"novelread"}, "version_code": {"74332"}, "version_name": {"7.4.3.32"},
-		"channel": {"vivo_8662_64"}, "device_platform": {"android"}, "device_type": {"PGT-AN10"},
-		"os_version": {"12"}, "update_version_code": {"74332"}, "iid": {installID},
-		"cdid": {newHongguoUUID()}, "device_id": {deviceID},
+		"aid": {"8662"}, "app_name": {"novelread"}, "version_code": {"74532"}, "version_name": {"7.4.5.32"},
+		"update_version_code": {"74532"}, "manifest_version_code": {"74532"},
+		"os": {"android"}, "ssmix": {"a"}, "channel": {"update_64"},
+		"device_platform": {"android"}, "device_type": {"25053RT47C"}, "device_brand": {"Redmi"},
+		"os_version": {"16"}, "os_api": {"36"}, "ac": {"wifi"}, "language": {"zh"}, "host_abi": {"arm64-v8a"},
+		"iid": {installID}, "cdid": {newHongguoUUID()}, "device_id": {deviceID},
 	}
 }
 
@@ -107,31 +113,46 @@ func hongguoV5AppendUvarint(out []byte, value uint64) []byte {
 
 type hongguoV5Field struct {
 	tag    int
+	kind   byte // 'n' 正数 zigzag、's' 有符号 zigzag、'b' 字节、'f' fixed32
 	number uint64
+	svalue int64
 	data   []byte
 }
 
 func hongguoV5Num(tag int, value uint64) hongguoV5Field {
-	return hongguoV5Field{tag: tag, number: value}
+	return hongguoV5Field{tag: tag, kind: 'n', number: value}
+}
+func hongguoV5Sint(tag int, value int64) hongguoV5Field {
+	return hongguoV5Field{tag: tag, kind: 's', svalue: value}
 }
 func hongguoV5Bytes(tag int, value []byte) hongguoV5Field {
-	return hongguoV5Field{tag: tag, data: value}
+	return hongguoV5Field{tag: tag, kind: 'b', data: value}
 }
 func hongguoV5Text(tag int, value string) hongguoV5Field {
-	return hongguoV5Field{tag: tag, data: []byte(value)}
+	return hongguoV5Field{tag: tag, kind: 'b', data: []byte(value)}
+}
+func hongguoV5Fixed32(tag int, value uint32) hongguoV5Field {
+	return hongguoV5Field{tag: tag, kind: 'f', data: hongguoV5Le32(value)}
 }
 
 func hongguoV5Proto(fields []hongguoV5Field) []byte {
 	var out []byte
 	for _, field := range fields {
-		if field.data != nil {
+		switch field.kind {
+		case 'f':
+			out = hongguoV5AppendUvarint(out, uint64(field.tag)*8+5)
+			out = append(out, field.data...)
+		case 'b':
 			if len(field.data) == 0 {
 				continue
 			}
 			out = hongguoV5AppendUvarint(out, uint64(field.tag)*8+2)
 			out = hongguoV5AppendUvarint(out, uint64(len(field.data)))
 			out = append(out, field.data...)
-		} else {
+		case 's':
+			out = hongguoV5AppendUvarint(out, uint64(field.tag)*8)
+			out = hongguoV5AppendUvarint(out, uint64((field.svalue<<1)^(field.svalue>>63)))
+		default:
 			out = hongguoV5AppendUvarint(out, uint64(field.tag)*8)
 			out = hongguoV5AppendUvarint(out, field.number*2)
 		}
@@ -483,17 +504,41 @@ func hongguoV5ProcessNonce(nowMs int64) (string, int64) {
 
 func hongguoV5Medusa(queryHash, f13 []byte, ts uint32, who map[string]string, nowMs int64) (string, error) {
 	nonceText, started := hongguoV5ProcessNonce(nowMs)
-	flags := make([]byte, 8)
+	// f5/f16 设备令牌：24 字符进程 nonce 前置 A 补足 25 位（N3urda/hongguoTV 实测口径）。
+	deviceToken := "A" + nonceText
+	flags := []byte{0x44, 0x80, 0, 0, 0, 0, 0, 0}
 	deviceInfo := hongguoV5Proto([]hongguoV5Field{
-		hongguoV5Num(1, 1), hongguoV5Num(2, 2), hongguoV5Text(3, "8662"), hongguoV5Text(4, who["device_id"]),
-		hongguoV5Text(5, nonceText), hongguoV5Text(6, "!noperm!"), hongguoV5Text(12, "Asia/Shanghai,8"),
-		hongguoV5Text(13, "zh_CN"), hongguoV5Text(22, who["os_version"]), hongguoV5Num(25, uint64(started)),
+		hongguoV5Sint(1, 1), hongguoV5Sint(2, 2), hongguoV5Text(3, "8662"), hongguoV5Text(4, who["device_id"]),
+		hongguoV5Text(5, deviceToken), hongguoV5Text(6, "!noperm!"),
+		hongguoV5Sint(7, -888888), hongguoV5Sint(8, -888888), hongguoV5Sint(9, 3), hongguoV5Sint(10, -888888),
+		hongguoV5Text(11, "!notset!"), hongguoV5Text(12, "Asia/Shanghai,8"), hongguoV5Text(13, "zh_CN"), hongguoV5Sint(14, 4),
+		hongguoV5Fixed32(16, 0), hongguoV5Fixed32(17, 0), hongguoV5Fixed32(18, 0),
+		hongguoV5Fixed32(19, 0), hongguoV5Fixed32(20, 0), hongguoV5Fixed32(21, 0),
+		hongguoV5Text(22, who["os_version"]), hongguoV5Sint(23, 41), hongguoV5Sint(24, 36),
+		hongguoV5Sint(25, started), hongguoV5Sint(26, started), hongguoV5Sint(27, started), hongguoV5Sint(28, nowMs),
+		hongguoV5Sint(29, -1),
 		hongguoV5Text(30, who["device_type"]), hongguoV5Text(31, who["device_brand"]),
-		hongguoV5Text(32, who["device_type"]), hongguoV5Text(34, who["device_brand"]),
+		hongguoV5Text(32, who["device_type"]), hongguoV5Text(33, who["device_type"]),
+		hongguoV5Text(34, who["device_brand"]), hongguoV5Text(35, who["device_brand"]), hongguoV5Text(36, who["device_brand"]),
+		hongguoV5Sint(38, 31),
 	})
+	envLaunchField, err := hongguoV5Random(4)
+	if err != nil {
+		return "", err
+	}
+	envPidField, err := hongguoV5Random(4)
+	if err != nil {
+		return "", err
+	}
+	envLaunch := int64(hongguoV5U32le(envLaunchField)%21) + 100
+	envPid := int64(hongguoV5U32le(envPidField)%2000) + 10001
 	env := hongguoV5Proto([]hongguoV5Field{
-		hongguoV5Text(6, "v04.10.03.04-bugfix"), hongguoV5Text(8, who["channel"]),
-		hongguoV5Bytes(12, deviceInfo), hongguoV5Text(14, who["version_name"]),
+		hongguoV5Sint(1, envLaunch), hongguoV5Sint(2, 247235599), hongguoV5Sint(3, 247235596),
+		hongguoV5Sint(5, 7), hongguoV5Text(6, "v04.10.03.04-bugfix"), hongguoV5Sint(7, envPid),
+		hongguoV5Text(8, who["channel"]),
+		hongguoV5Bytes(12, deviceInfo),
+		hongguoV5Bytes(13, hongguoV5Proto([]hongguoV5Field{hongguoV5Sint(1, int64(ts)), hongguoV5Sint(2, -2), hongguoV5Sint(4, 200)})),
+		hongguoV5Text(14, who["version_name"]),
 	})
 	randomField, err := hongguoV5Random(4)
 	if err != nil {
@@ -506,8 +551,9 @@ func hongguoV5Medusa(queryHash, f13 []byte, ts uint32, who map[string]string, no
 		hongguoV5Text(7, who["version_name"]), hongguoV5Text(8, "v04.10.03-ml-android"),
 		hongguoV5Num(9, 0x040a0300), hongguoV5Bytes(10, flags), hongguoV5Num(12, uint64(ts)),
 		hongguoV5Bytes(13, f13), hongguoV5Bytes(14, queryHash[0:6]),
-		hongguoV5Bytes(15, hongguoV5Proto([]hongguoV5Field{hongguoV5Num(1, 1), hongguoV5Num(2, 1), hongguoV5Num(3, 1), hongguoV5Num(5, 1)})),
-		hongguoV5Num(17, uint64(ts)), hongguoV5Text(20, "none"), hongguoV5Num(21, 377),
+		hongguoV5Bytes(15, hongguoV5Proto([]hongguoV5Field{hongguoV5Sint(1, 305), hongguoV5Sint(2, 4), hongguoV5Sint(3, 694367), hongguoV5Sint(5, 1621072674)})),
+		hongguoV5Text(16, deviceToken),
+		hongguoV5Num(17, uint64(ts)), hongguoV5Text(20, "none"), hongguoV5Num(21, 312),
 		hongguoV5Bytes(23, env),
 		hongguoV5Text(24, `{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}`),
 	})

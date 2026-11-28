@@ -151,7 +151,12 @@ func (app *UIApp) handlePlaybackMediaFile(writer http.ResponseWriter, request *h
 	// 解密缓存命中则直接 ServeFile（支持 Range）；未命中先完整解密再传，保证文件可播。
 	if track == "video" {
 		if _, cachedPath, cacheErr := app.downloader.ensurePlaybackCacheFile(ctx, task); cacheErr == nil {
-			if ok, _ := existingGood(cachedPath, 1); ok {
+			if ok, size := existingGood(cachedPath, 1<<20); ok {
+				app.downloader.recordDiagnostic(diagnosticEvent{
+					Level: "info", Event: "download.served", Source: sourceFromDramaID(task.DramaID),
+					DramaID: task.DramaID, Episode: task.Index, TotalBytes: size,
+					Message: "serve " + filepath.Base(cachedPath),
+				})
 				// 后台预热下一集，缩短批量下载等待。
 				if next, ok := app.playbackTaskForEpisode(session, episode+1); ok {
 					go func(next Task) {
@@ -185,7 +190,7 @@ func (app *UIApp) handlePlaybackMediaFile(writer http.ResponseWriter, request *h
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(app.cfg.OutputDir, path)
 		}
-		if ok, _ := existingGood(path, 1); ok {
+		if ok, _ := existingGood(path, 1<<20); ok {
 			contentType := mediaMIMEForURL(path)
 			if contentType != "" {
 				writer.Header().Set("Content-Type", contentType)
@@ -290,9 +295,9 @@ func (app *UIApp) tryOriginalPlaybackOpen(request *http.Request, sessionID strin
 		return nil, false
 	}
 
-	// 本地已有文件（完整或半截）交给 HLS/续传路径，避免把断点文件当完整片源
+	// 本地已有大文件才交给续传；几百 KB 的残片必须重下。
 	if task.OutPath != "" {
-		if ok, _ := existingGood(task.OutPath, 1); ok {
+		if ok, _ := existingGood(task.OutPath, 1<<20); ok {
 			return nil, false
 		}
 	}

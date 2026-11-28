@@ -54,3 +54,8 @@ ios/CI.md
 ios/scripts/smoke_api.py
 *-local-private/
 juku-local-private/
+
+# local debug captures (screenshots / view dumps)
+backend/*.png
+backend/*.xml
+backend/playback-settings.json
