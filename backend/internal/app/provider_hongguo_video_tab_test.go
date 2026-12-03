@@ -27,8 +27,12 @@ func TestHongguoVideoTabUsesCatalogRecipe(t *testing.T) {
 			t.Errorf("video_tab 应为 GET %s，实际 %s %s", hongguoVideoTabPath, request.Method, request.URL.Path)
 			return rankingHTTPResponse(request, 404, ""), nil
 		}
-		if request.URL.Host != "reading.snssdk.com" {
-			t.Errorf("video_tab 应打模型域，实际 %s", request.URL.Host)
+		knownHost := false
+		for _, host := range hongguoPlaybackHosts {
+			knownHost = knownHost || request.URL.Host == host
+		}
+		if !knownHost {
+			t.Errorf("video_tab 应打已知线路，实际 %s", request.URL.Host)
 		}
 		query := request.URL.Query()
 		if query.Get("video_id") != episode || query.Get("video_id_type") != "0" ||
@@ -72,5 +76,28 @@ func TestHongguoPlaybackRotatesDeviceOnEmptyBody(t *testing.T) {
 	}
 	if !used["800000000000000001"] || !used["800000000000000002"] {
 		t.Fatalf("未按预期轮换设备: used=%v", used)
+	}
+}
+
+// TestHongguoPlaybackSwitchesRouteOnEmptyBody 首线路空正文时切备用线路（N3urda 0.16.28 口径）。
+func TestHongguoPlaybackSwitchesRouteOnEmptyBody(t *testing.T) {
+	const episode = "7708355462780947519"
+	payload := hongguoVideoTabFixturePayload(episode, "https://media.example.test/rotated-route.mp4")
+	usedHosts := map[string]bool{}
+	d := rankingTestDownloader(t, func(request *http.Request) (*http.Response, error) {
+		host := request.URL.Host
+		usedHosts[host] = true
+		if host == hongguoPlaybackHosts[0] {
+			// 首线路空正文；备用线路成功。
+			return rankingHTTPResponse(request, http.StatusOK, ""), nil
+		}
+		return rankingHTTPResponse(request, http.StatusOK, payload), nil
+	})
+	media, err := d.resolveHongguoAppMedia(context.Background(), episode)
+	if err != nil || media.URL != "https://media.example.test/rotated-route.mp4" {
+		t.Fatalf("换线路后应取流成功: media=%+v err=%v", media, err)
+	}
+	if !usedHosts[hongguoPlaybackHosts[0]] || !usedHosts[hongguoPlaybackHosts[1]] {
+		t.Fatalf("未按预期切换线路: usedHosts=%v", usedHosts)
 	}
 }
