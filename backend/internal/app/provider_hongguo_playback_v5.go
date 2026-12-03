@@ -23,7 +23,9 @@ const hongguoPlaybackBaseURL = "https://api5-normal-sinfonlinea.fqnovel.com"
 const hongguoPlaybackPath = "/novel/player/multi_video_model/player/v1/"
 // hongguoVideoTabPath 2026-11-24 上游口径：player 入口连续空正文后，取流首选迁移到 B 域 video_tab。
 const hongguoVideoTabPath = "/reading/bookapi/video_tab/multi_video_model/v1/"
-// hongguoPreloadPath 2026-11-23 起播放主链：preload/v1 + gzip 请求体 + dr_scene=preload。
+// hongguoSingleModelPath 2026-12-03 起单集兜底入口（N3urda issue #179 口径）。
+const hongguoSingleModelPath = "/novel/player/video_model/v1/"
+// hongguoPreloadPath 批量入口：修正签名（field21=369 + 零 flags）后返回全档位，作首选。
 const hongguoPreloadPath = "/novel/player/multi_video_model/preload/v1"
 const hongguoPlaybackUserAgent = "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)"
 const hongguoV5License = "646637794"
@@ -36,11 +38,11 @@ func mustHexBytes(value string) []byte {
 	return raw
 }
 
-// hongguoPlaybackQuery 是 V5 播放链路的 74532 精简 query（N3urda/hongguoTV 实测档位）。
+// hongguoPlaybackQuery 是 V5 播放链路的 74732 精简 query（N3urda/hongguoTV 2026-12-03 实测档位）。
 func hongguoPlaybackQuery(deviceID, installID string) url.Values {
 	return url.Values{
-		"aid": {"8662"}, "app_name": {"novelread"}, "version_code": {"74532"}, "version_name": {"7.4.5.32"},
-		"update_version_code": {"74532"}, "manifest_version_code": {"74532"},
+		"aid": {"8662"}, "app_name": {"novelread"}, "version_code": {"74732"}, "version_name": {"7.4.7.32"},
+		"update_version_code": {"74732"}, "manifest_version_code": {"74732"},
 		"os": {"android"}, "ssmix": {"a"}, "channel": {"update_64"},
 		"device_platform": {"android"}, "device_type": {"25053RT47C"}, "device_brand": {"Redmi"},
 		"os_version": {"16"}, "os_api": {"36"}, "ac": {"wifi"}, "language": {"zh"}, "host_abi": {"arm64-v8a"},
@@ -506,7 +508,8 @@ func hongguoV5Medusa(queryHash, f13 []byte, ts uint32, who map[string]string, no
 	nonceText, started := hongguoV5ProcessNonce(nowMs)
 	// f5/f16 设备令牌：24 字符进程 nonce 前置 A 补足 25 位（N3urda/hongguoTV 实测口径）。
 	deviceToken := "A" + nonceText
-	flags := []byte{0x44, 0x80, 0, 0, 0, 0, 0, 0}
+	// 2026-12-03 上游口径：信封 flags 为 8 个零字节，旧 4480 标志会让新注册匿名设备返回 200 空包。
+	flags := make([]byte, 8)
 	deviceInfo := hongguoV5Proto([]hongguoV5Field{
 		hongguoV5Sint(1, 1), hongguoV5Sint(2, 2), hongguoV5Text(3, "8662"), hongguoV5Text(4, who["device_id"]),
 		hongguoV5Text(5, deviceToken), hongguoV5Text(6, "!noperm!"),
@@ -553,7 +556,7 @@ func hongguoV5Medusa(queryHash, f13 []byte, ts uint32, who map[string]string, no
 		hongguoV5Bytes(13, f13), hongguoV5Bytes(14, queryHash[0:6]),
 		hongguoV5Bytes(15, hongguoV5Proto([]hongguoV5Field{hongguoV5Sint(1, 305), hongguoV5Sint(2, 4), hongguoV5Sint(3, 694367), hongguoV5Sint(5, 1621072674)})),
 		hongguoV5Text(16, deviceToken),
-		hongguoV5Num(17, uint64(ts)), hongguoV5Text(20, "none"), hongguoV5Num(21, 312),
+		hongguoV5Num(17, uint64(ts)), hongguoV5Text(20, "none"), hongguoV5Num(21, 369),
 		hongguoV5Bytes(23, env),
 		hongguoV5Text(24, `{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}`),
 	})

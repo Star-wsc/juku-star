@@ -161,21 +161,7 @@ func (downloader *Downloader) resolveHongguoAppMedia(ctx context.Context, videoI
 	if err := hongguoEmptyWait(ctx); err != nil {
 		return providerMedia{}, err
 	}
-	payload := map[string]any{
-		"biz_param": map[string]any{
-			"detail_page_version": 0, "device_level": 4, "disable_digg_stat": false,
-			"disable_video_relate_book": false, "need_all_video_definition": true,
-			"need_mp4_align": false, "use_os_player": false, "use_server_dns": false,
-			"video_platform": 1024,
-		},
-		"mixed_video_id_map": map[string]any{"1004": []string{videoID}},
-		"dr_scene":           "preload",
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return providerMedia{}, err
-	}
-	// 2026-11-24 上游口径：video_tab 首选，空正文/不兼容编码时轮换辅助设备重试，player V5 兜底。
+	// 2026-12-03 上游口径：video_model/v1 平铺单集首选，video_tab 兜底；空正文/异常时换线路，再换辅助设备。
 	if err := downloader.ensureHongguoDevice(ctx, nil); err != nil {
 		return providerMedia{}, fmt.Errorf("红果设备准备失败：%w", err)
 	}
@@ -184,22 +170,15 @@ func (downloader *Downloader) resolveHongguoAppMedia(ctx context.Context, videoI
 	for rotations := 0; ; rotations++ {
 		var mediaErr error
 		for _, host := range hongguoPlaybackHosts {
-			tabMedia, tabErr := downloader.hongguoVideoTabMedia(ctx, videoID, deviceID, installID, host)
-			if tabErr == nil {
-				hongguoEmptyOK()
-				downloader.hongguoMediaCache.put(videoID, tabMedia)
-				return tabMedia, nil
-			}
-			if ctx.Err() != nil {
-				return providerMedia{}, ctx.Err()
-			}
-			mediaErr = tabErr
-			// video_tab 故障时回退 player V5；空正文/异常换线路重试（N3urda/hongguoTV 0.16.28 口径）。
-			if !errors.Is(tabErr, errHongguoNoCompatibleMedia) {
-				result, playerErr := downloader.hongguoPlaybackV5Request(ctx, body, deviceID, installID, host)
+			for _, request := range []func(context.Context, string, string, string, string) (map[string]any, error){
+				downloader.hongguoPlaybackV5Request,
+				downloader.hongguoSingleModelRequest,
+			} {
+				result, playerErr := request(ctx, videoID, deviceID, installID, host)
 				if ctx.Err() != nil {
 					return providerMedia{}, ctx.Err()
 				}
+				mediaErr = playerErr
 				if playerErr == nil {
 					data := nestedMap(result, "data")
 					if data == nil {
@@ -217,12 +196,18 @@ func (downloader *Downloader) resolveHongguoAppMedia(ctx context.Context, videoI
 						}
 						mediaErr = parseErr
 					}
-				} else if errors.Is(playerErr, errHongguoEmptyPlaybackBody) {
-					mediaErr = playerErr
-				} else {
-					mediaErr = fmt.Errorf("video_tab 取流失败：%v；player 取流失败：%w", tabErr, playerErr)
 				}
 			}
+			tabMedia, tabErr := downloader.hongguoVideoTabMedia(ctx, videoID, deviceID, installID, host)
+			if tabErr == nil {
+				hongguoEmptyOK()
+				downloader.hongguoMediaCache.put(videoID, tabMedia)
+				return tabMedia, nil
+			}
+			if ctx.Err() != nil {
+				return providerMedia{}, ctx.Err()
+			}
+			mediaErr = tabErr
 		}
 		// 全部线路空正文/不兼容编码才值得换设备重试。
 		if !errors.Is(mediaErr, errHongguoNoCompatibleMedia) && !errors.Is(mediaErr, errHongguoEmptyPlaybackBody) {
@@ -243,12 +228,42 @@ func (downloader *Downloader) resolveHongguoAppMedia(ctx context.Context, videoI
 	}
 }
 
-func (downloader *Downloader) hongguoPlaybackV5Request(ctx context.Context, body []byte, deviceID, installID, host string) (map[string]any, error) {
-	// 2026-11-23 起主链为 preload/v1 + gzip 请求体（N3urda/hongguoTV 实测口径）。
-	address := "https://" + host + hongguoPreloadPath
+// hongguoPlaybackV5Request 批量入口（首选）：签名修正后返回全档位（360p~1080p）。
+func (downloader *Downloader) hongguoPlaybackV5Request(ctx context.Context, videoID, deviceID, installID, host string) (map[string]any, error) {
+	raw, err := json.Marshal(map[string]any{
+		"biz_param": map[string]any{
+			"detail_page_version": 0, "device_level": 4, "disable_digg_stat": false,
+			"disable_video_relate_book": false, "need_all_video_definition": true,
+			"need_mp4_align": false, "use_os_player": false, "use_server_dns": false,
+			"video_platform": 1024,
+		},
+		"mixed_video_id_map": map[string]any{"1004": []string{videoID}},
+		"dr_scene":           "preload",
+	})
+	if err != nil {
+		return nil, err
+	}
+	return downloader.hongguoPostModel(ctx, "https://"+host+hongguoPreloadPath, raw, deviceID, installID)
+}
+
+// hongguoSingleModelRequest 单集平铺入口（兜底）：批量入口空正文时使用（N3urda issue #179 口径）。
+func (downloader *Downloader) hongguoSingleModelRequest(ctx context.Context, videoID, deviceID, installID, host string) (map[string]any, error) {
+	flat, err := json.Marshal(map[string]any{
+		"video_id": videoID, "video_id_type": 0, "device_level": 4,
+		"need_all_video_definition": true, "need_mp4_align": false,
+		"use_os_player": false, "video_platform": 1024, "source": 4, "from_video_id": "",
+	})
+	if err != nil {
+		return nil, err
+	}
+	return downloader.hongguoPostModel(ctx, "https://"+host+hongguoSingleModelPath, flat, deviceID, installID)
+}
+
+// hongguoPostModel gzip 请求体 + V5 签名发送模型请求。
+func (downloader *Downloader) hongguoPostModel(ctx context.Context, address string, raw []byte, deviceID, installID string) (map[string]any, error) {
 	var compressed bytes.Buffer
 	writer := gzip.NewWriter(&compressed)
-	if _, err := writer.Write(body); err != nil {
+	if _, err := writer.Write(raw); err != nil {
 		return nil, err
 	}
 	if err := writer.Close(); err != nil {
